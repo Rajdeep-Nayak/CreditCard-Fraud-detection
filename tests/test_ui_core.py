@@ -193,3 +193,37 @@ def test_demo_batch_weights_restore_the_test_window():
     assert int(batch["Class"].sum()) == int(test["Class"].sum())  # every fraud is kept
     assert list(batch.columns) == [*FEATURE_COLS, "Class", "weight"]
     assert (batch.loc[batch["Class"] == 1, "weight"] == 1.0).all()
+
+
+# ---------------------------------------------------------------- SHAP and showcase samples
+from fraudguard.ui_core import explain_with_shap, pick_showcase_samples, supports_shap  # noqa: E402
+
+
+def test_shap_explanation_is_exact_and_maps_to_raw_columns():
+    shap = pytest.importorskip("shap")  # noqa: F841
+    backend = local_backend()
+    assert supports_shap(backend)
+    assert not supports_shap(StubBackend())
+    record = make_synthetic_creditcard(1, seed=3)[FEATURE_COLS].iloc[0].to_dict()
+    rows, base, units = explain_with_shap(backend.bundle.model, record)
+    features = {r["feature"] for r in rows}
+    assert "Time (hour of day)" in features and "hour_sin" not in features
+    assert features - {"Time (hour of day)"} <= set(FEATURE_COLS)
+    raw = base + sum(r["effect"] for r in rows)
+    p = backend.predict([record])[0]["fraud_probability"]
+    expected = p if units == "probability" else np.log(p / (1 - p))
+    assert raw == pytest.approx(expected, abs=1e-3)
+
+
+def test_showcase_samples_cover_hits_misses_and_false_alarms():
+    test = split_data(make_synthetic_creditcard(8000, fraud_rate=0.03)).test.reset_index(drop=True)
+    rng = np.random.default_rng(0)
+    scores = np.where(test[TARGET] == 1, rng.uniform(0.2, 1.0, len(test)), rng.uniform(0.0, 0.6, len(test)))
+    samples = pick_showcase_samples(test, scores, threshold=0.5)
+    names = [s["name"] for s in samples]
+    assert any("caught" in n for n in names)
+    assert any("misses" in n for n in names)
+    assert any("false alarm" in n for n in names)
+    for s in samples:
+        assert set(s["record"]) == set(FEATURE_COLS)
+        assert s["actual_class"] == (1 if s["name"].startswith("Fraud") else 0)

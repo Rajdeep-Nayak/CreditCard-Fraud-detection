@@ -1,7 +1,6 @@
 """Request / response models. Requests are strict: unknown fields, negative amounts and
 NaN/inf values are rejected with a 422 before they ever reach the model."""
 
-from typing import List
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
@@ -25,7 +24,7 @@ Transaction = create_model(
 
 
 class BatchRequest(BaseModel):
-    transactions: List[Transaction] = Field(..., min_length=1, max_length=MAX_BATCH)
+    transactions: list[Transaction] = Field(..., min_length=1, max_length=MAX_BATCH)
 
 
 class Prediction(BaseModel):
@@ -43,4 +42,4 @@ class BatchPredictResponse(BaseModel):
     threshold: float
     count: int
     flagged: int
-    predictions: List[Prediction]
+    predictions: list[Prediction]

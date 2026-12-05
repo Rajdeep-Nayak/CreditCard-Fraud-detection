@@ -13,3 +13,5 @@ mlflow.db
 notebooks
 docs/*.png
 tests
+!docs/cv_pr_auc.png
+!docs/shap_summary.png
