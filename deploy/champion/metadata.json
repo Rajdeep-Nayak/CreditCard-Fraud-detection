@@ -1,7 +1,7 @@
 {
-  "model_version": 2,
-  "model": "rf",
-  "threshold": 0.2964970639313417,
+  "model_version": 3,
+  "model": "lightgbm",
+  "threshold": 0.5141954895080864,
   "feature_columns": [
     "Time",
     "V1",
@@ -35,20 +35,27 @@
     "Amount"
   ],
   "tags": {
-    "model": "rf",
+    "model": "lightgbm",
     "imbalance": "class_weight",
-    "run_name": "rf-class_weight-20261020-062910",
-    "threshold": "0.2964970639313417",
-    "git_sha": "1437d5d",
-    "trained_at_utc": "20261020-062910",
-    "val_pr_auc": "0.760149",
-    "val_roc_auc": "0.953319",
-    "val_precision": "0.951220",
-    "val_recall": "0.750000",
-    "val_f1": "0.838710",
-    "val_cost_saving_pct": "76.085072",
-    "promoted_at_utc": "2026-10-20T06:31:03+00:00"
+    "calibration": "sigmoid",
+    "run_name": "lightgbm-class_weight-20261205-093647",
+    "threshold": "0.5141954895080864",
+    "trained_at_utc": "20261205-093647",
+    "val_pr_auc": "0.783295",
+    "val_roc_auc": "0.983879",
+    "val_precision": "0.926829",
+    "val_recall": "0.730769",
+    "val_f1": "0.817204",
+    "val_cost_saving_pct": "76.034383",
+    "promoted_over": "rf v2 (val_pr_auc 0.760149)",
+    "promoted_at_utc": "2026-12-05T09:37:43+00:00"
   },
-  "source": "registry:fraud-detector@champion",
-  "exported_at_utc": "2026-10-20T11:49:23+00:00"
+  "tuning": "Optuna, 40 trials, walk-forward PR-AUC 0.773 (configs/tuned_lightgbm.yaml)",
+  "versions": {
+    "python": "3.13.18",
+    "sklearn": "1.9.1",
+    "pandas": "3.0.6"
+  },
+  "source": "training run lightgbm-class_weight-20261205-093647; promoted by the registry rule (higher validation PR-AUC)",
+  "exported_at_utc": "2026-12-05T09:37:43+00:00"
 }

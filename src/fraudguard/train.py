@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 import sklearn
 
+from .calibration import calibrate
 from .config import flatten, load_config
 from .data import FEATURE_COLS, TARGET, load_data, split_data
 from .metrics import compute_metrics, recall_at_precision, select_threshold
@@ -56,6 +57,10 @@ def run_training(cfg: dict, df: pd.DataFrame | None = None, data_info: dict | No
         tracker.log_params({**flatten(cfg), **{f"data.{k}": v for k, v in data_info.items()}})
 
         model.fit(splits.train[FEATURE_COLS], splits.train[TARGET])
+        if cfg["calibration"] == "sigmoid":
+            # Platt scaling on validation: monotonic, so ranking and the flagged set are unchanged,
+            # but probabilities become real-world fraud rates instead of class-weighted scores
+            model = calibrate(model, splits.val[FEATURE_COLS], splits.val[TARGET])
 
         # 1) choose the threshold on validation data only
         val_score = model.predict_proba(splits.val[FEATURE_COLS])[:, 1]
@@ -108,6 +113,7 @@ def run_training(cfg: dict, df: pd.DataFrame | None = None, data_info: dict | No
         version_tags = {
             "model": name,
             "imbalance": cfg["imbalance"],
+            "calibration": cfg["calibration"],
             "run_name": run_name,
             "threshold": str(threshold),
             "git_sha": _git_sha() or "unknown",
@@ -147,9 +153,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", default="configs/train.yaml")
     parser.add_argument("--models", help="comma-separated list, e.g. logreg,rf,hgb (overrides model.name)")
     parser.add_argument("--no-tracking", action="store_true", help="disable MLflow logging")
+    parser.add_argument("--override", help="YAML merged on top of --config, e.g. configs/tuned_lightgbm.yaml")
     args = parser.parse_args(argv)
 
     overrides: dict = {"tracking": {"enabled": False}} if args.no_tracking else {}
+    if args.override:
+        import yaml
+
+        from .config import deep_update
+
+        with open(args.override, encoding="utf-8") as fh:
+            overrides = deep_update(yaml.safe_load(fh) or {}, overrides)
     base_cfg = load_config(args.config, overrides)
     df, info = load_data(base_cfg["data"]["path"], base_cfg["data"]["drop_duplicates"])
     print(f"Loaded {info['rows']:,} rows ({info['duplicates_dropped']} duplicates dropped), fraud rate {info['fraud_rate']:.4%}")

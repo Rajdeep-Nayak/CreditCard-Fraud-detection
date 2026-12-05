@@ -20,7 +20,8 @@ if _SRC.is_dir() and str(_SRC) not in sys.path:
 import pandas as pd
 import streamlit as st
 
-from fraudguard.data import FEATURE_COLS
+from fraudguard.data import FEATURE_COLS, TARGET
+from fraudguard.monitoring import PSI_ALERT, PSI_WARN, capacity_curve
 from fraudguard.ui_core import (
     apply_threshold,
     best_cost_threshold,
@@ -29,17 +30,21 @@ from fraudguard.ui_core import (
     explain_with_shap,
     make_backend,
     operating_point,
+    replay_stream,
     score_dataframe,
     supports_shap,
     threshold_sweep,
 )
 from fraudguard.ui_viz import (
+    alerts_timeline_chart,
     architecture_html,
+    capacity_chart,
     cost_chart,
     effects_chart,
     gauge_html,
     hero_html,
     precision_recall_chart,
+    psi_timeline_chart,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -100,6 +105,25 @@ def scored_demo_batch(_backend, model_version: str):
     if not path.exists():
         return None
     return score_dataframe(_backend, pd.read_csv(path))
+
+
+@st.cache_data(show_spinner=False)
+def load_stream():
+    path = ROOT / "demo_stream.csv.gz"
+    return pd.read_csv(path) if path.exists() else None
+
+
+@st.cache_data(show_spinner=False)
+def load_reference():
+    path = ROOT / "monitoring_reference.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+@st.cache_data(show_spinner="Replaying the transaction stream...")
+def cached_replay(_backend, model_version: str, threshold: float, incident: str, window_minutes: int):
+    return replay_stream(
+        _backend, load_stream(), load_reference(), threshold, window_minutes=window_minutes, incident=incident
+    )
 
 
 def load_samples():
@@ -176,11 +200,12 @@ with st.sidebar:
     if PUBLIC_MLFLOW_URL:
         st.markdown(f"[MLflow experiments and registry]({PUBLIC_MLFLOW_URL})")
 
-tab_score, tab_batch, tab_sim, tab_eval, tab_how, tab_card = st.tabs(
+tab_score, tab_batch, tab_sim, tab_live, tab_eval, tab_how, tab_card = st.tabs(
     [
         "🔍 Score a transaction",
         "📦 Batch analysis",
-        "💰 Cost simulator",
+        "💰 Cost & capacity",
+        "📡 Live monitoring",
         "🧪 Validation & SHAP",
         "⚙️ How it works",
         "📄 Model card",
@@ -268,12 +293,19 @@ with tab_score:
                 "names carry no business meaning, but the pattern shows which signals the model relies on."
             )
             show_chart(effects_chart(single["contributions"], x_title="SHAP value (contribution to fraud probability)"))
-        elif single.get("method") == "shap":
+        elif single.get("method") == "shap" and single.get("units") == "log-odds":
+            final_logit = single["base_value"] + sum(c["effect"] for c in single["contributions"])
             st.caption(
-                "Exact SHAP values (TreeSHAP) for this transaction, in log-odds: each feature moves the score up "
-                "(red) or down (green) from the model's average. V1-V28 are anonymised PCA components."
+                f"Exact SHAP values (TreeSHAP) in log-odds, the scale on which gradient boosting adds up evidence. "
+                f"The model starts at {single['base_value']:+.2f} (the typical, very low fraud rate) and each feature "
+                f"pushes it up (red) or down (green) to {final_logit:+.2f}, which is a fraud probability of "
+                f"{single['probability']:.1%}. Every +1 roughly multiplies the odds of fraud by 2.7. "
+                "V1-V28 are anonymised PCA components."
             )
             show_chart(effects_chart(single["contributions"], x_title="SHAP value (log-odds of fraud)"))
+        elif single.get("method") == "shap":
+            st.caption("Exact SHAP values (TreeSHAP) of the model before probability calibration.")
+            show_chart(effects_chart(single["contributions"], x_title="SHAP value (uncalibrated score)"))
         else:
             st.caption(
                 "Each bar is how much the probability drops when that feature is replaced by a neutral value "
@@ -372,12 +404,17 @@ with tab_batch:
 
 # ------------------------------------------------------------------ 3. cost simulator
 with tab_sim:
-    st.subheader("Why 0.5 is the wrong threshold")
+    st.subheader("Where should the threshold be?")
     st.caption(
         "A fraud model outputs a probability. The decision threshold turns it into an action, and the right value "
         "depends on money: a missed fraud costs its amount, a false alarm costs a fixed review cost."
     )
-    demo = scored_demo_batch(backend, str(info.get("version")))
+    # the replayed test window (every fraud + a 10 % legit sample, re-weighted) gives far smoother curves than the
+    # small demo batch; fall back to the batch if the stream file is missing
+    if load_stream() is not None and load_reference() is not None:
+        demo = cached_replay(backend, str(info.get("version")), model_threshold, "none", 30)[2]
+    else:
+        demo = scored_demo_batch(backend, str(info.get("version")))
     if demo is None:
         st.info("Run `python scripts/make_demo_samples.py` to create the demo batch this simulator uses.")
     else:
@@ -409,11 +446,136 @@ with tab_sim:
             st.markdown("**Precision and recall by threshold**")
             show_chart(precision_recall_chart(sweep, model_threshold, threshold))
         st.caption(
-            f"Built from the demo batch: all {frauds} test-window frauds plus a sample of legitimate transactions that "
-            "is re-weighted to the real fraud rate. With so few frauds the curves are noisy, so read the shape, not the decimals."
+            f"Built from the test window: all {frauds} frauds plus a 10 % sample of legitimate transactions, re-weighted "
+            "to full volume. The model's own threshold was tuned on the earlier validation window, so it need not be the "
+            "cheapest point here. With so few frauds the curves are noisy, so read the shape, not the decimals."
         )
 
-# ------------------------------------------------------------------ 4. validation and explainability
+    stream_df = load_stream()
+    if stream_df is not None:
+        st.markdown("---")
+        st.subheader("How many analysts do you have?")
+        st.caption(
+            "Fraud teams rarely pick a probability cut-off. They have a fixed number of reviewers and work the riskiest "
+            "transactions first. Set the review budget and see how much fraud that team would catch."
+        )
+        stream_scores = cached_replay(backend, str(info.get("version")), model_threshold, "none", 30)[2]
+        curve = capacity_curve(
+            stream_scores["fraud_probability"], stream_scores[TARGET], stream_scores["Amount"], stream_scores["weight"]
+        )
+        budget = st.select_slider(
+            "Reviews per 10,000 transactions", options=list(curve["alerts_per_10k"]), value=5,
+            help="At about 100,000 card transactions a day, 5 per 10,000 means 50 reviews a day.",
+        )
+        row = curve[curve["alerts_per_10k"] == budget].iloc[0]
+        b1, b2, b3, b4 = st.columns(4)
+        b1.metric("Frauds caught", f"{row['recall']:.0%}")
+        b2.metric("Reviews that are fraud", f"{row['precision']:.0%}")
+        b3.metric("Fraud amount caught", f"{row['fraud_amount_caught_pct']:.0f}%")
+        b4.metric("Score cut-off this implies", f"{row['score_cutoff']:.3f}")
+        st.markdown(
+            f"<div class='insight'>With <b>{budget} reviews per 10,000 transactions</b> (about {budget * 10} a day at "
+            f"100,000 transactions a day) the team catches <b>{row['recall']:.0%}</b> of fraud, and "
+            f"<b>{row['precision']:.0%}</b> of the transactions they open really are fraud.</div>",
+            unsafe_allow_html=True,
+        )
+        show_chart(capacity_chart(curve, budget))
+        st.caption(
+            f"Computed on the {len(stream_df):,}-row replay of the test window (every fraud plus a 10 % sample of "
+            "legitimate transactions, re-weighted to full volume)."
+        )
+
+# ------------------------------------------------------------------ 4. live monitoring
+with tab_live:
+    st.subheader("Watch the model in production")
+    st.caption(
+        "The held-out test window replayed as a live feed in 30-minute windows. Each window is scored, and every input "
+        "is compared with the most recent pre-deployment window using the population stability index (PSI). "
+        "Inject an incident to see the monitor catch it."
+    )
+    if load_stream() is None or load_reference() is None:
+        st.info("Run `python scripts/make_demo_samples.py` to create the stream and the drift reference.")
+    else:
+        incident_labels = {
+            "No incident": "none",
+            "Amount spike (new merchant with 5x larger tickets)": "amount_spike",
+            "Upstream bug shifts two key features (V12, V14)": "feature_shift",
+        }
+        l1, l2 = st.columns([2, 1])
+        incident_label = l1.selectbox("Simulated incident, starting halfway through the feed", list(incident_labels))
+        windows, tables, scored_stream = cached_replay(
+            backend, str(info.get("version")), threshold, incident_labels[incident_label], 30
+        )
+        position = l2.slider("Replay up to window", 1, len(windows), len(windows))
+        replay = st.button("▶ Replay the feed", help="Animates the windows one by one.")
+
+        live_area = st.empty()
+
+        def render(upto: int):
+            view = windows.iloc[:upto]
+            current = view.iloc[-1]
+            table = tables[upto - 1]
+            with live_area.container():
+                worst = max(current["max_feature_psi"], current["score_psi"])
+                if worst >= PSI_ALERT:
+                    st.error(
+                        f"🚨 {current['clock']}: major distribution shift in **{current['worst_signal']}** "
+                        f"(PSI {current['max_feature_psi']:.2f}). Page the on-call, check the upstream data and consider "
+                        "retraining before trusting new scores."
+                    )
+                elif worst >= PSI_WARN:
+                    st.warning(f"⚠️ {current['clock']}: moderate shift in **{current['worst_signal']}**, worth a look.")
+                else:
+                    st.success(f"✅ {current['clock']}: all monitored inputs and the score look like the reference data.")
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Transactions so far", f"{view['transactions'].sum():,.0f}")
+                m2.metric("Alerts raised", f"{view['alerts'].sum():,.0f}")
+                m3.metric("Frauds caught / total", f"{view['caught'].sum():.0f} / {view['frauds'].sum():.0f}")
+                m4.metric("Worst PSI this window", f"{worst:.2f}")
+                c1, c2 = st.columns(2, gap="large")
+                with c1:
+                    st.markdown("**Alerts per window**")
+                    show_chart(alerts_timeline_chart(view))
+                with c2:
+                    st.markdown("**Drift per window**")
+                    show_chart(psi_timeline_chart(view, PSI_WARN, PSI_ALERT))
+                d1, d2 = st.columns(2, gap="large")
+                with d1:
+                    st.markdown(f"**Drift check, {current['clock']}**")
+                    st.dataframe(
+                        table.head(8), hide_index=True,
+                        column_config={"psi": st.column_config.NumberColumn("PSI", format="%.3f")},
+                    )
+                with d2:
+                    st.markdown(f"**Review queue, {current['clock']}**")
+                    queue = scored_stream[scored_stream["window"] == current["window"]]
+                    queue = queue.sort_values("fraud_probability", ascending=False).head(8)
+                    st.dataframe(
+                        queue[["fraud_probability", "Amount", TARGET]].rename(columns={TARGET: "turned out fraud"}),
+                        hide_index=True,
+                        column_config={
+                            "fraud_probability": st.column_config.ProgressColumn(
+                                "Fraud probability", min_value=0.0, max_value=1.0, format="%.3f"
+                            )
+                        },
+                    )
+
+        if replay:
+            for upto in range(1, len(windows) + 1):
+                render(upto)
+                time.sleep(0.5)
+        else:
+            render(position)
+        st.caption(
+            "PSI below 0.10 is stable, 0.10 to 0.25 is worth investigating and above 0.25 is a major shift: the rule of "
+            "thumb credit-risk teams use. In production the labels in the review queue arrive days later, from "
+            "chargebacks and analyst decisions. A real finding from building this: against the older training "
+            "window (day 1), V1 and V3 already have PSI above 1, while against the most recent window they are stable. "
+            "Card behaviour shifts day to day, so the reference must be recent and the model retrained often. The API can log every prediction (`FRAUD_PREDICTION_LOG`) and "
+            "`python -m fraudguard.monitoring` runs this same check on the log."
+        )
+
+# ------------------------------------------------------------------ 5. validation and explainability
 with tab_eval:
     st.subheader("How sure are we about these numbers?")
     report_path = REPO / "reports" / "evaluation.json"
@@ -443,14 +605,25 @@ with tab_eval:
         st.markdown("**What the model relies on (SHAP)**")
         st.caption(
             "Each dot is one test-window transaction. Features are ranked by their average impact; red dots are high "
-            "feature values. Low values of V12, V14, V10 and V17 and high values of V4 and V11 push the score towards "
+            "feature values. Low values of V14, V12 and V10 and high values of V4 and V11 push the score towards "
             "fraud. The Score tab shows the same breakdown for a single transaction."
         )
         shap_png = REPO / "docs" / "shap_summary.png"
         if shap_png.exists():
             st.image(str(shap_png))
+        cal = report["champion"].get("calibration")
+        cal_png = REPO / "docs" / "calibration.png"
+        if cal and cal_png.exists():
+            st.markdown("**Are the probabilities honest? (calibration)**")
+            st.caption(
+                "Platt scaling, fitted on the validation window, turns the class-weighted scores into real-world "
+                f"probabilities: the average predicted probability is {cal['mean_predicted_after']:.3%} against an "
+                f"observed fraud rate of {cal['observed_fraud_rate']:.3%} on the test window. It is monotonic, so the "
+                "ranking and PR-AUC do not change."
+            )
+            st.image(str(cal_png), width=560)
 
-# ------------------------------------------------------------------ 5. how it works
+# ------------------------------------------------------------------ 6. how it works
 with tab_how:
     st.subheader("From notebook to product")
     embed_html(architecture_html(), height=270)
@@ -477,7 +650,7 @@ with tab_how:
     st.markdown("**Run the whole stack yourself**")
     st.code("git clone " + REPO_URL + "\ncd CreditCard-Fraud-detection\ndocker compose up --build", language="bash")
 
-# ------------------------------------------------------------------ 6. model card
+# ------------------------------------------------------------------ 7. model card
 with tab_card:
     st.subheader("Model card")
     st.markdown(

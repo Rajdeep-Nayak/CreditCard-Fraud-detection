@@ -10,7 +10,7 @@ from __future__ import annotations
 import warnings
 
 import numpy as np
-from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
 
 
 def confusion_counts(y_true, y_pred) -> dict[str, int]:
@@ -49,6 +49,7 @@ def compute_metrics(
     out: dict[str, float] = {
         "roc_auc": float(roc_auc_score(y_true, y_score)),
         "pr_auc": float(average_precision_score(y_true, y_score)),
+        "brier": float(brier_score_loss(y_true, y_score)),
         "threshold": float(threshold),
         "precision": precision,
         "recall": recall,

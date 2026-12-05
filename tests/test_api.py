@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 pytest.importorskip("fastapi")
@@ -98,3 +100,15 @@ def test_service_reports_503_when_model_cannot_load():
         health = client.get("/health")
         assert health.status_code == 503 and "not found" in health.json()["detail"]
         assert client.post("/predict", json=EXAMPLE_TRANSACTION).status_code == 503
+
+
+def test_predictions_are_logged_when_enabled(tmp_path, monkeypatch):
+    log = tmp_path / "logs" / "predictions.jsonl"
+    monkeypatch.setenv("FRAUD_PREDICTION_LOG", str(log))
+    app = create_app(lambda: load_local_bundle(trained_run_dir()))
+    with TestClient(app) as client:
+        assert client.post("/predict", json=EXAMPLE_TRANSACTION).status_code == 200
+        assert client.post("/predict/batch", json={"transactions": [EXAMPLE_TRANSACTION] * 2}).status_code == 200
+    lines = [json.loads(x) for x in log.read_text().splitlines()]
+    assert len(lines) == 3
+    assert {"ts", "model_version", "Amount", "fraud_probability", "is_fraud"} <= set(lines[0])

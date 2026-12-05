@@ -31,12 +31,25 @@ from .models import build_model
 
 # Candidates compared in walk-forward CV: (label, model, imbalance strategy)
 CANDIDATES = (
-    ("Logistic regression, no reweighting", "logreg", "none"),
-    ("Logistic regression, class weights", "logreg", "class_weight"),
-    ("Logistic regression, SMOTE", "logreg", "smote"),
-    ("Random forest, class weights", "rf", "class_weight"),
-    ("Gradient boosting, class weights", "hgb", "class_weight"),
+    ("Logistic regression, no reweighting", "logreg", "none", {}),
+    ("Logistic regression, class weights", "logreg", "class_weight", {}),
+    ("Logistic regression, SMOTE", "logreg", "smote", {}),
+    ("Random forest, class weights", "rf", "class_weight", {}),
+    ("Gradient boosting, class weights", "hgb", "class_weight", {}),
 )
+TUNED_CONFIG = Path("configs/tuned_lightgbm.yaml")
+
+
+def candidates() -> list[tuple]:
+    """The fixed candidates plus the Optuna-tuned LightGBM, if `fraudguard.tune` has been run."""
+    out = list(CANDIDATES)
+    if TUNED_CONFIG.exists():
+        import yaml
+
+        tuned = yaml.safe_load(TUNED_CONFIG.read_text())
+        out.append(("LightGBM, class weights, tuned", tuned["model"]["name"], tuned["imbalance"],
+                    tuned["model"]["params"]))
+    return out
 
 BLUE, ORANGE, GREY, INK, MUTED = "#257de0", "#f47230", "#c8c8c8", "#191919", "#666666"
 
@@ -58,8 +71,8 @@ def walk_forward_folds(dev: pd.DataFrame, n_folds: int = 4, min_train_frac: floa
 
 def cross_validate(cfg: dict, dev: pd.DataFrame, n_folds: int = 4) -> list[dict]:
     rows = []
-    for label, model_name, imbalance in CANDIDATES:
-        model_cfg = {**cfg, "model": {"name": model_name, "params": {}}, "imbalance": imbalance}
+    for label, model_name, imbalance, params in candidates():
+        model_cfg = {**cfg, "model": {"name": model_name, "params": params}, "imbalance": imbalance}
         fold_scores = []
         t0 = time.time()
         for train_idx, val_idx in walk_forward_folds(dev, n_folds):
@@ -129,7 +142,16 @@ def shap_values_for(model, X: pd.DataFrame):
     values = np.asarray(values)
     if values.ndim == 3:  # (n, features, classes) -> fraud class
         values = values[..., 1]
+    if hasattr(model, "a"):  # CalibratedPipeline: Platt scaling is linear in log-odds
+        values = values * model.a
     return values, Xt
+
+
+def shap_units(model) -> str:
+    """Random forests explain probabilities; boosted models (and their calibration) explain log-odds."""
+    return "change in fraud probability" if hasattr(model.named_steps["clf"], "estimators_") and not hasattr(
+        model.named_steps["clf"], "booster_"
+    ) else "log-odds of fraud"
 
 
 # ---------------------------------------------------------------- charts
@@ -170,14 +192,15 @@ def plot_cv(rows: list[dict], path: Path) -> Path:
     return path
 
 
-def plot_shap_global(values: np.ndarray, Xt: pd.DataFrame, path: Path, top: int = 12) -> Path:
+def plot_shap_global(values: np.ndarray, Xt: pd.DataFrame, path: Path, top: int = 12,
+                     units: str = "change in fraud probability") -> Path:
     import matplotlib.pyplot as plt
     import shap
 
     plt.figure(dpi=150)
     shap.summary_plot(values, Xt, max_display=top, show=False, plot_size=(8, 5.2))
     fig = plt.gcf()
-    fig.axes[0].set_xlabel("SHAP value (change in fraud probability)", fontsize=10, color=INK)
+    fig.axes[0].set_xlabel(f"SHAP value ({units})", fontsize=10, color=INK)
     fig.axes[0].set_title("What drives the fraud score (SHAP, test window)", loc="left", fontsize=11, color=INK)
     fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
@@ -209,6 +232,35 @@ def plot_cost_curve(y_true, y_score, amounts, cost_fp: float, threshold: float, 
     ax.legend(frameon=False, fontsize=9, loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2)
     _style(ax)
     ax.grid(axis="y", color="#ececec", linewidth=0.8)
+    fig.tight_layout()
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+    return path
+
+
+def plot_calibration(rows_by_model: dict[str, list[dict]], path: Path) -> Path:
+    """Reliability diagram on log axes: predicted fraud probability vs. observed fraud rate per bin."""
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(6.2, 4.4), dpi=150)
+    lims = [1e-4, 1]
+    ax.plot(lims, lims, color=GREY, linewidth=1, linestyle="--", label="perfectly calibrated")
+    for (name, rows), color in zip(rows_by_model.items(), (ORANGE, BLUE), strict=False):
+        pts = [r for r in rows if r["observed_rate"] > 0]
+        ax.plot([r["mean_predicted"] for r in pts], [r["observed_rate"] for r in pts], marker="o", markersize=6,
+                linewidth=2, color=color, label=name)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(*lims)
+    ax.set_ylim(*lims)
+    ax.set_xlabel("Predicted fraud probability (bin average)", fontsize=9, color=MUTED)
+    ax.set_ylabel("Observed fraud rate", fontsize=9, color=MUTED)
+    ax.set_title("Calibration on the test window", loc="left", fontsize=11, color=INK)
+    ax.legend(frameon=False, fontsize=8.5, loc="upper left")
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    ax.tick_params(colors=MUTED, labelsize=8.5)
+    ax.grid(color="#ececec", linewidth=0.6)
     fig.tight_layout()
     fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
@@ -264,6 +316,24 @@ def main(argv: list[str] | None = None) -> None:
         print(f"  test {k:<9} {v['point']:.3f}  95% CI [{v['low']:.3f}, {v['high']:.3f}]")
     plot_cost_curve(test[TARGET], score, amounts, cost_fp, threshold, figs / "cost_threshold.png")
 
+    if hasattr(model, "raw_proba"):  # calibrated champion: compare before / after Platt scaling
+        from .calibration import reliability_table
+
+        raw = model.raw_proba(test[FEATURE_COLS])
+        tables = {
+            "before calibration": reliability_table(test[TARGET], raw),
+            "after Platt scaling": reliability_table(test[TARGET], score),
+        }
+        report["champion"]["calibration"] = {
+            "brier_before": compute_metrics(test[TARGET], raw, 0.5)["brier"],
+            "brier_after": report["champion"]["test_at_tuned"]["brier"],
+            "mean_predicted_before": float(np.mean(raw)),
+            "mean_predicted_after": float(np.mean(score)),
+            "observed_fraud_rate": float(test[TARGET].mean()),
+            "reliability": tables,
+        }
+        plot_calibration(tables, figs / "calibration.png")
+
     # SHAP: all test frauds plus a random sample of legitimate transactions
     frauds = test[test[TARGET] == 1]
     legit = test[test[TARGET] == 0].sample(min(args.shap_rows, (test[TARGET] == 0).sum()), random_state=0)
@@ -271,7 +341,7 @@ def main(argv: list[str] | None = None) -> None:
     values, Xt = shap_values_for(model, sample[FEATURE_COLS])
     importance = pd.Series(np.abs(values).mean(axis=0), index=Xt.columns).sort_values(ascending=False)
     report["champion"]["shap_mean_abs_top10"] = {k: float(v) for k, v in importance.head(10).items()}
-    plot_shap_global(values, Xt, figs / "shap_summary.png")
+    plot_shap_global(values, Xt, figs / "shap_summary.png", units=shap_units(model))
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
