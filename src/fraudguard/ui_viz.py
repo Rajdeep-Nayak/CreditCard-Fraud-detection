@@ -214,7 +214,7 @@ def cost_chart(sweep: pd.DataFrame, model_threshold: float, chosen: float):
             ],
         )
     )
-    return (line + _marker_rules(model_threshold, chosen)).properties(height=280)
+    return (line + _marker_rules(model_threshold, chosen)).resolve_scale(color="independent").properties(height=280)
 
 
 def precision_recall_chart(sweep: pd.DataFrame, model_threshold: float, chosen: float):
@@ -234,4 +234,89 @@ def precision_recall_chart(sweep: pd.DataFrame, model_threshold: float, chosen: 
             ),
         )
     )
-    return (lines + _marker_rules(model_threshold, chosen)).properties(height=280)
+    return (lines + _marker_rules(model_threshold, chosen)).resolve_scale(color="independent").properties(height=280)
+
+
+# ------------------------------------------------------------------ live monitoring and capacity
+def alerts_timeline_chart(windows: pd.DataFrame):
+    """Alerts per window, split into confirmed frauds and false alarms."""
+    import altair as alt
+
+    long = windows.melt(
+        id_vars=["window", "clock"], value_vars=["caught", "false_alarms"], var_name="kind", value_name="count"
+    )
+    long["kind"] = long["kind"].map({"caught": "fraud (confirmed later)", "false_alarms": "false alarm"})
+    return (
+        alt.Chart(long)
+        .mark_bar()
+        .encode(
+            x=alt.X("clock:N", sort=list(windows["clock"]), title=None, axis=alt.Axis(labelAngle=-40)),
+            y=alt.Y("count:Q", title="Alerts per window", stack=True),
+            color=alt.Color(
+                "kind:N",
+                scale=alt.Scale(domain=["fraud (confirmed later)", "false alarm"], range=[RED, AMBER]),
+                legend=alt.Legend(title=None, orient="top"),
+            ),
+            tooltip=["clock", "kind", alt.Tooltip("count:Q", format=",.0f")],
+        )
+        .properties(height=240)
+    )
+
+
+def psi_timeline_chart(windows: pd.DataFrame, warn: float = 0.10, alert: float = 0.25):
+    """Worst feature PSI and score PSI per window, with the usual 0.10 / 0.25 bands."""
+    import altair as alt
+
+    long = windows.melt(
+        id_vars=["window", "clock", "worst_signal"], value_vars=["max_feature_psi", "score_psi"],
+        var_name="signal", value_name="psi",
+    )
+    long["signal"] = long["signal"].map({"max_feature_psi": "worst input feature", "score_psi": "model score"})
+    order = list(windows["clock"])
+    lines = (
+        alt.Chart(long)
+        .mark_line(point=True, strokeWidth=2)
+        .encode(
+            x=alt.X("clock:N", sort=order, title=None, axis=alt.Axis(labelAngle=-40)),
+            y=alt.Y("psi:Q", title="PSI vs. reference window (log scale)", scale=alt.Scale(type="symlog", constant=0.05)),
+            color=alt.Color(
+                "signal:N",
+                scale=alt.Scale(domain=["worst input feature", "model score"], range=["#4F8BF9", "#c084fc"]),
+                legend=alt.Legend(title=None, orient="top"),
+            ),
+            tooltip=["clock", "signal", "worst_signal", alt.Tooltip("psi:Q", format=".3f")],
+        )
+    )
+    bands = pd.DataFrame({"psi": [warn, alert], "label": ["investigate (0.10)", "major shift (0.25)"]})
+    rules = (
+        alt.Chart(bands)
+        .mark_rule(strokeDash=[5, 4])
+        .encode(y="psi:Q", color=alt.Color("label:N", scale=alt.Scale(range=[AMBER, RED]), legend=None))
+    )
+    text = alt.Chart(bands).mark_text(align="left", dx=4, dy=-6, color="#9aa4b2").encode(
+        y="psi:Q", text="label:N", x=alt.value(0)
+    )
+    return (rules + text + lines).resolve_scale(color="independent").properties(height=240)
+
+
+def capacity_chart(curve: pd.DataFrame, chosen: int):
+    """Recall and precision as the review budget grows."""
+    import altair as alt
+
+    long = curve.melt(id_vars="alerts_per_10k", value_vars=["recall", "precision"], var_name="metric", value_name="value")
+    lines = (
+        alt.Chart(long)
+        .mark_line(point=True, strokeWidth=2)
+        .encode(
+            x=alt.X("alerts_per_10k:Q", title="Reviews per 10,000 transactions", scale=alt.Scale(type="log")),
+            y=alt.Y("value:Q", title="Share", scale=alt.Scale(domain=[0, 1.02]), axis=alt.Axis(format="%")),
+            color=alt.Color(
+                "metric:N",
+                scale=alt.Scale(domain=["recall", "precision"], range=["#4F8BF9", AMBER]),
+                legend=alt.Legend(title=None, orient="top"),
+            ),
+            tooltip=["alerts_per_10k", "metric", alt.Tooltip("value:Q", format=".0%")],
+        )
+    )
+    rule = alt.Chart(pd.DataFrame({"x": [chosen]})).mark_rule(color="#E6EAF2", strokeDash=[5, 4]).encode(x="x:Q")
+    return (lines + rule).properties(height=260)

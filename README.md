@@ -3,35 +3,36 @@
 [![Live demo](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://rajdeep-fraudguard.streamlit.app)
 [![CI](https://github.com/Rajdeep-Nayak/CreditCard-Fraud-detection/actions/workflows/ci.yml/badge.svg)](https://github.com/Rajdeep-Nayak/CreditCard-Fraud-detection/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
-![scikit-learn](https://img.shields.io/badge/scikit--learn-1.9-orange)
+![LightGBM](https://img.shields.io/badge/LightGBM-Optuna--tuned-green)
+[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
 **[▶ Try the live demo](https://rajdeep-fraudguard.streamlit.app)**: score real held-out transactions, see *why* the
-model flagged them (SHAP), and drag the decision threshold to watch the cost of fraud change.
+model flagged them (SHAP), size an analyst team, and break the data feed to watch the drift monitor catch it.
 
 An end-to-end fraud-detection system on 284k real card transactions (0.17 % fraud): leakage-free time-based
-evaluation, class-imbalance handling, a decision threshold chosen from business costs, SHAP explanations,
-an MLflow model registry, a FastAPI scoring service, a Streamlit app, Docker and CI.
+evaluation, class-imbalance handling, Optuna tuning, calibrated probabilities, a decision threshold chosen from
+business costs, SHAP explanations, drift monitoring, an MLflow model registry, a FastAPI service, a Streamlit app,
+Docker and CI.
 
-![The app: score a transaction and explain it](docs/ui_score.png)
+![Demo: scoring with SHAP, then a simulated data incident caught by the drift monitor](docs/demo.gif)
 
 ## Results at a glance
 
-Champion: **random forest with class weights**, trained on the past and tested on the most recent 20 % of
-transactions (56,745 transactions, 74 frauds), which no step of model selection or tuning ever saw.
+Champion: **LightGBM, tuned with Optuna and calibrated with Platt scaling**. It was trained on the past and tested on
+the most recent 20 % of transactions (56,745 transactions, 74 frauds), which no step of model selection, tuning
+or calibration ever saw.
 
 | On the unseen test window | Value | 95 % bootstrap CI |
 |---|---|---|
-| PR-AUC | **0.81** | 0.71 to 0.89 |
-| Fraud recall (frauds caught) | **76 %** (56 of 74) | 66 % to 85 % |
-| Fraud precision (alerts that are fraud) | **90 %** | 82 % to 97 % |
-| False alarms | **6 in 56,671** legitimate transactions | |
-| Fraud cost avoided vs. no model | **65 %** | |
+| PR-AUC | **0.79** | 0.70 to 0.88 |
+| Fraud recall (frauds caught) | **74 %** (55 of 74) | 65 % to 83 % |
+| Fraud precision (alerts that are fraud) | **92 %** | 84 % to 98 % |
+| False alarms | **5 in 56,671** legitimate transactions | |
+| Fraud cost avoided vs. no model | **53 %** | |
 
-**The cost-tuned threshold matters.** With the default 0.5 cut-off the same model catches 50 frauds and avoids
-46 % of the fraud cost. The threshold tuned on the validation window (0.30) catches 56 and avoids **65 %**, for 5
-more false alarms.
-
-![Threshold vs. cost and recall](docs/cost_threshold.png)
+Because the scores are calibrated, the cost-optimal threshold chosen on the validation window is a readable
+**0.51**: flag a transaction when it is more likely fraud than not. The cost and capacity trade-offs are
+interactive in the app.
 
 ## Why the numbers can be trusted
 
@@ -41,55 +42,80 @@ Fraud data makes it easy to fool yourself. This project avoids the usual traps:
 |---|---|
 | Accuracy looks great (99.8 % by flagging nothing) | Reports **PR-AUC** and **fraud-class** precision and recall only |
 | Random splits leak the future into training | **Time-based split**: train on the past, tune on the next window, test on the most recent one |
-| One lucky split | **Walk-forward cross-validation** (4 expanding-window folds) to compare models, plus **bootstrap CIs** on the test result |
+| One lucky split | **Walk-forward cross-validation** (4 expanding-window folds) to compare and tune models, plus **bootstrap CIs** on the test result |
 | Oversampling before splitting leaks test rows | **SMOTE runs inside the pipeline**, so it only ever sees each fold's training data |
 | Preprocessing fitted on all data | Scaling and feature engineering live **inside the sklearn Pipeline** |
+| Picking the model that looks best on the test set | The champion is chosen by a fixed rule (**validation PR-AUC**) and kept even when the test set disagrees (see below) |
 | Threshold left at 0.5 or tuned on the test set | Threshold chosen on **validation** from explicit costs (a missed fraud costs its amount, a false alarm costs 5) |
-| Duplicates in both train and test | 1,081 exact duplicates removed first |
+| Scores that are not probabilities | **Platt scaling** on validation; monotonic, so ranking and PR-AUC are unchanged |
 | A black box | **Exact TreeSHAP** explanations for every prediction in the app, plus a global summary |
+| Silent failure after launch | **PSI drift monitoring** on every input and on the score, plus prediction logging in the API |
 
-### Model comparison: walk-forward cross-validation
+### Model comparison and tuning: walk-forward cross-validation
 
-Each fold trains on every transaction up to a point in time and validates on the next block. The test window is
-not used. This also shows why imbalance handling matters: class weights or SMOTE add about 0.1 PR-AUC to
-logistic regression.
+Each fold trains on every transaction up to a point in time and validates on the next block; the test window is
+not used. Imbalance handling matters: class weights or SMOTE add about 0.1 PR-AUC to logistic regression. An
+Optuna search (40 trials, scored by this same walk-forward PR-AUC) took LightGBM to the top.
 
 ![Walk-forward cross-validation](docs/cv_pr_auc.png)
 
 | Model and imbalance strategy | PR-AUC (mean ± std over folds) | Recall at 80 % precision |
 |---|---|---|
-| **Random forest, class weights** | **0.74 ± 0.09** | **0.79** |
+| **LightGBM, class weights, Optuna-tuned** | **0.77 ± 0.07** | 0.77 |
+| Random forest, class weights | 0.74 ± 0.09 | 0.79 |
 | Logistic regression, SMOTE | 0.72 ± 0.13 | 0.69 |
-| Gradient boosting, class weights | 0.71 ± 0.08 | 0.72 |
+| Gradient boosting (sklearn), class weights | 0.71 ± 0.08 | 0.72 |
 | Logistic regression, class weights | 0.71 ± 0.14 | 0.57 |
 | Logistic regression, no reweighting | 0.61 ± 0.10 | 0.47 |
 
-The spread across folds is large (each fold has only 25 to 84 frauds), so the honest reading is "the random
-forest is consistently at or near the top", not "it wins by 0.02".
+**Not peeking at the test set.** Tuned LightGBM beat the previous random-forest champion on walk-forward CV (0.77
+vs 0.74) and on validation PR-AUC (0.78 vs 0.76), so the promotion rule made it champion. On the test window it
+scores 0.79 against the random forest's 0.81. A paired bootstrap puts that difference between -0.03 and +0.01, so
+there is no real difference. Switching back because the test set looked better would quietly overfit to it.
+An amount-aware expected-loss decision rule was also tried; it lost on validation, so it was not adopted.
+
+### Calibration
+
+![Calibration before and after Platt scaling](docs/calibration.png)
+
+After Platt scaling, transactions scored around 0.2 % are fraud about 0.2 % of the time, and the average
+predicted probability (0.132 %) matches the observed fraud rate (0.130 %). The Brier score improves from
+0.00045 to 0.00040.
 
 ### Explainability (SHAP)
 
 ![SHAP summary](docs/shap_summary.png)
 
-Low values of V12, V14, V10 and V17 and high values of V4 and V11 push transactions towards fraud. V1-V28 are
-anonymised PCA components, so SHAP shows *what the model relies on*, not a business rule. In the app every
-scored transaction gets its own exact SHAP breakdown that adds up to its fraud probability.
+Low values of V14, V12 and V10 and high values of V4 and V11 push transactions towards fraud; time of day matters
+too. V1-V28 are anonymised PCA components, so SHAP shows *what the model relies on*, not a business rule. In the
+app every scored transaction gets its own exact SHAP breakdown, which adds up to its calibrated log-odds.
 
-Reproduce every number and chart in this section with `python -m fraudguard.evaluate` (about 5 minutes on a
-laptop); the raw results are in [reports/evaluation.json](reports/evaluation.json).
+### Monitoring: a real finding
+
+The app replays the test window as a live feed and computes the population stability index (PSI) of every key
+input against a reference window. Against the **training** window (day 1), V1 and V3 already have a PSI above 1,
+a major shift. Against the most recent pre-deployment window they are stable. Card behaviour moves day to day,
+so the monitor uses a recent reference and the model should be retrained often. Injecting a simulated upstream bug
+pushes PSI above 5 within one window.
+
+Reproduce every number and chart above with `python -m fraudguard.tune` (about 12 minutes) and
+`python -m fraudguard.evaluate` (about 5 minutes); raw results are in [reports/](reports/).
 
 ## The app
 
-Six tabs, running the real champion model in-process:
+Seven tabs, running the real champion model in-process:
 
 - **Score a transaction**: real held-out examples chosen to show the full picture: a confident catch, a close call,
   **a fraud the model misses** and **a false alarm**. Edit any feature and get a risk gauge plus a SHAP explanation.
 - **Batch analysis**: upload a CSV (or use the demo batch) for precision, recall, a ranked risk table and a download.
-- **Cost simulator**: drag the threshold and the cost of a false alarm; watch cost, recall and precision trade off.
+- **Cost & capacity**: drag the threshold and the cost of a false alarm, then set how many transactions your
+  analysts can review per 10,000 and see how much fraud they would catch.
+- **Live monitoring**: the test window as a live feed with alerts, a review queue and PSI drift checks; inject an
+  incident and press Replay.
 - **Validation & SHAP**: confidence intervals, walk-forward CV and the global SHAP chart.
 - **How it works** and **Model card**: the pipeline and an honest list of limitations.
 
-![Validation tab](docs/ui_validation.png)
+![The app: score a transaction and explain it](docs/ui_score.png)
 
 Run it locally:
 
@@ -104,7 +130,8 @@ streamlit run app/streamlit_app.py        # uses the committed model in deploy/c
 2. Click **Create app** → **Deploy a public app from GitHub**.
 3. Repository `Rajdeep-Nayak/CreditCard-Fraud-detection`, branch `main`, main file `app/streamlit_app.py`.
 4. Set **App URL** to `rajdeep-fraudguard` (or any free name), open **Advanced settings** and pick **Python 3.12**.
-5. Click **Deploy**. Dependencies come from `app/requirements.txt`; no secrets or API server are needed.
+5. Click **Deploy**. Dependencies come from `app/requirements.txt` (and `packages.txt`); no secrets or API server
+   are needed.
 
 If you choose a different URL, update the two demo links at the top of this README.
 
@@ -112,13 +139,15 @@ If you choose a different URL, update the two demo links at the top of this READ
 
 ```
 creditcard.csv ─► data.py (validate, de-duplicate, time split)
-                 └► train.py: Pipeline[features.py ► model] ─► threshold from costs (validation) ─► test report
-                        │                                       └► MLflow run + registry version
+                 ├► tune.py: Optuna, scored by walk-forward PR-AUC ─► configs/tuned_lightgbm.yaml
+                 └► train.py: Pipeline[features.py ► model] ─► Platt calibration + cost threshold (validation)
+                        │                                    └► test report, MLflow run + registry version
                         ▼
               registry.py promote (best validation PR-AUC ► "champion") ─► export ─► deploy/champion
-                                                                                   ├► FastAPI  /predict
-                                                                                   └► Streamlit app (+ SHAP)
-evaluate.py: walk-forward CV, bootstrap CIs, SHAP report        CI: ruff + pytest + champion load check + Docker build
+                                                                                   ├► FastAPI /predict (+ prediction log)
+                                                                                   └► Streamlit app (SHAP, monitoring)
+evaluate.py: walk-forward CV, bootstrap CIs, calibration, SHAP     monitoring.py: PSI drift on a feed or the API log
+CI: ruff + pytest + champion load check + Docker build
 ```
 
 ## Model registry
@@ -156,6 +185,12 @@ Requests are validated strictly: unknown fields, negative amounts and non-numeri
 A sample payload is in [docs/sample_transaction.json](docs/sample_transaction.json). To point the Streamlit app
 at the API instead of the in-process model, set `FRAUD_API_URL=http://127.0.0.1:8000`.
 
+Set `FRAUD_PREDICTION_LOG=logs/predictions.jsonl` to log every scored transaction, then check the log for drift:
+
+```bash
+python -m fraudguard.monitoring --log logs/predictions.jsonl     # PSI per feature and for the score
+```
+
 ![API docs](docs/api_docs.png)
 
 ## Docker
@@ -173,7 +208,7 @@ docker compose up --build
 | MLflow | http://localhost:5000 |
 
 The API image serves the exported champion from `deploy/champion/`. The images pin the library versions the
-model was trained with, because a pickled scikit-learn model must be loaded by the same version.
+model was trained with, because a pickled model must be loaded by the same library versions.
 
 ## Reproduce from scratch
 
@@ -185,8 +220,11 @@ python scripts/download_data.py                        # real data via Kaggle CL
 # or: python scripts/download_data.py --synthetic      # instant demo data, never report results from it
 
 python -m fraudguard.train --config configs/train.yaml --models logreg,rf,hgb
+python -m fraudguard.tune --trials 40                  # Optuna on LightGBM -> configs/tuned_lightgbm.yaml
+python -m fraudguard.train --override configs/tuned_lightgbm.yaml   # add `calibration: sigmoid` to calibrate
 python -m fraudguard.registry promote
-python -m fraudguard.evaluate                          # walk-forward CV, bootstrap CIs, SHAP charts
+python scripts/make_demo_samples.py                    # demo samples, live-feed replay, drift reference
+python -m fraudguard.evaluate                          # walk-forward CV, bootstrap CIs, calibration, SHAP
 pytest
 ```
 
@@ -196,10 +234,10 @@ Every knob (split, features, imbalance strategy, model, costs, tracking, registr
 ## Project layout
 
 ```
-app/                      Streamlit app, its requirements (used by Streamlit Cloud) and demo data
+app/                      Streamlit app, its requirements (used by Streamlit Cloud), demo data and live-feed replay
 deploy/champion/          the exported champion model the app and the API serve
-reports/evaluation.json   walk-forward CV, bootstrap CIs and SHAP importances
-configs/train.yaml        every knob: split, features, imbalance handling, model, costs, tracking, registry
+reports/                  evaluation.json (CV, bootstrap CIs, calibration, SHAP) and tuning.json (Optuna)
+configs/                  train.yaml (every knob) and tuned_lightgbm.yaml (Optuna's best parameters)
 docs/                     charts, screenshots, findings on the original notebooks, sample payload
 notebooks/legacy/         the original exploratory notebooks, kept for history
 src/fraudguard/
@@ -208,7 +246,10 @@ src/fraudguard/
   models.py               logreg, random forest, hist-gradient-boosting, lightgbm (+ optional SMOTE)
   metrics.py              fraud-class metrics, cost-based threshold selection
   train.py                training CLI
-  evaluate.py             walk-forward CV, bootstrap confidence intervals, SHAP report
+  tune.py                 Optuna search scored by walk-forward PR-AUC
+  calibration.py          Platt scaling that keeps the pipeline explainable
+  evaluate.py             walk-forward CV, bootstrap confidence intervals, calibration and SHAP report
+  monitoring.py           PSI drift checks, incident simulation, analyst-capacity curve
   registry.py, tracking.py  MLflow registry (register, promote, export) and tracking
   serving.py, api/        framework-free scoring and the FastAPI app
   ui_core.py, ui_viz.py   app logic (backends, SHAP, batch scoring, cost analysis) and charts
