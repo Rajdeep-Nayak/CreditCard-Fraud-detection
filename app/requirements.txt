@@ -1,0 +1,13 @@
+# Dependencies for the hosted demo (Streamlit Community Cloud reads this file because it sits next to
+# the entry point). Select Python 3.12 in the app's advanced settings.
+# The model in deploy/champion is a scikit-learn pickle, so these versions must match the ones it was
+# trained with (same pins as docker/requirements-core.txt).
+pandas==3.0.6
+numpy==2.5.4
+scikit-learn==1.9.1
+joblib==1.6.0
+pyyaml>=6.0
+streamlit>=1.40,<2
+altair>=5.0
+requests>=2.31
+shap>=0.46

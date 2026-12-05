@@ -9,7 +9,6 @@ from fraudguard.api.app import create_app  # noqa: E402
 from fraudguard.api.example import EXAMPLE_TRANSACTION  # noqa: E402
 from fraudguard.api.schemas import MAX_BATCH  # noqa: E402
 from fraudguard.serving import load_local_bundle  # noqa: E402
-
 from test_serving import trained_run_dir  # noqa: E402
 
 

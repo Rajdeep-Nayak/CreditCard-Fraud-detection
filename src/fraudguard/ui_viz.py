@@ -70,7 +70,7 @@ def gauge_html(probability: float, threshold: float) -> str:
 # Hero header
 # --------------------------------------------------------------------------------------
 def hero_html(model_label: str, repo_url: str | None = None) -> str:
-    chips = ["FastAPI", "MLflow registry", "Docker Compose", "Time-based evaluation", "Cost-based threshold"]
+    chips = ["Time-based evaluation", "Cost-based threshold", "SHAP explanations", "MLflow registry", "FastAPI", "Docker"]
     chip_html = "".join(f"<span class='chip'>{html.escape(c)}</span>" for c in chips)
     link = (
         f"<a class='btn' href='{html.escape(repo_url, quote=True)}' target='_blank' rel='noopener'>View on GitHub &rarr;</a>"
@@ -149,7 +149,11 @@ def architecture_html(steps: Sequence[tuple[str, str]] = ARCHITECTURE_STEPS) -> 
 # --------------------------------------------------------------------------------------
 # Altair charts
 # --------------------------------------------------------------------------------------
-def effects_chart(effects: Sequence[dict[str, Any]], top: int = 10):
+def effects_chart(
+    effects: Sequence[dict[str, Any]],
+    top: int = 10,
+    x_title: str = "Change in fraud probability when the feature is neutralised",
+):
     """Diverging bars: which features pushed this transaction's score up (red) or down (green)."""
     import altair as alt
 
@@ -159,8 +163,8 @@ def effects_chart(effects: Sequence[dict[str, Any]], top: int = 10):
         alt.Chart(df)
         .mark_bar()
         .encode(
-            x=alt.X("effect:Q", title="Change in fraud probability when the feature is neutralised"),
-            y=alt.Y("feature:N", sort=list(df["feature"]), title=None),
+            x=alt.X("effect:Q", title=x_title),
+            y=alt.Y("feature:N", sort=list(df["feature"]), title=None, axis=alt.Axis(labelOverlap=False)),
             color=alt.Color(
                 "direction:N",
                 scale=alt.Scale(domain=["raises risk", "lowers risk"], range=[RED, GREEN]),
@@ -168,7 +172,8 @@ def effects_chart(effects: Sequence[dict[str, Any]], top: int = 10):
             ),
             tooltip=["feature", alt.Tooltip("value:Q", format=".3f"), alt.Tooltip("effect:Q", format="+.3f")],
         )
-        .properties(height=max(120, 26 * len(df) + 50))
+        .properties(height=max(160, 30 * len(df) + 110))
+        .properties(autosize=alt.AutoSizeParams(type="fit-x", contains="padding"))
     )
 
 

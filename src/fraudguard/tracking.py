@@ -6,9 +6,10 @@ lets the pipeline run without MLflow installed, and keeps the MLflow surface in 
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 
 class NullTracker:

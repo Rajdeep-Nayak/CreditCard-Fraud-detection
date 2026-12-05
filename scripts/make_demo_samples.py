@@ -2,7 +2,8 @@
 
     python scripts/make_demo_samples.py
 
-Writes app/demo_samples.json (a few single transactions) and app/demo_batch.csv (a small labelled batch).
+Writes app/demo_samples.json (a few single transactions chosen to show hits, misses and a false alarm
+of the champion in deploy/champion) and app/demo_batch.csv (a small labelled batch).
 The rows are an excerpt of the public Kaggle dataset (ULB Machine Learning Group); none were used for training.
 """
 
@@ -12,8 +13,9 @@ import json
 from pathlib import Path
 
 from fraudguard.config import load_config
-from fraudguard.data import TARGET, load_data, split_data
-from fraudguard.ui_core import build_demo_batch, pick_demo_samples
+from fraudguard.data import FEATURE_COLS, TARGET, load_data, split_data
+from fraudguard.serving import load_local_bundle
+from fraudguard.ui_core import build_demo_batch, pick_demo_samples, pick_showcase_samples
 
 OUT = Path("app")
 
@@ -25,7 +27,14 @@ def main() -> None:
     test = splits.test
 
     OUT.mkdir(exist_ok=True)
-    samples = pick_demo_samples(test, n_each=3, seed=cfg["split"]["seed"])
+    model_dir = Path("deploy/champion")
+    if (model_dir / "model.joblib").exists():
+        # pick cases that show the champion's hits, misses and false alarms
+        bundle = load_local_bundle(model_dir)
+        scores = bundle.model.predict_proba(test[FEATURE_COLS])[:, 1]
+        samples = pick_showcase_samples(test, scores, bundle.threshold)
+    else:
+        samples = pick_demo_samples(test, n_each=3, seed=cfg["split"]["seed"])
     (OUT / "demo_samples.json").write_text(json.dumps(samples, indent=2), encoding="utf-8")
 
     batch = build_demo_batch(test, n_legit=300, seed=cfg["split"]["seed"])
