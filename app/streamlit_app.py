@@ -1,17 +1,24 @@
 """fraudguard UI.   streamlit run app/streamlit_app.py
 
-Talks to the FastAPI service if FRAUD_API_URL is set, otherwise loads artifacts/champion in-process.
+Talks to the FastAPI service if FRAUD_API_URL is set, otherwise loads the champion in-process
+(artifacts/champion if exported, else the committed deploy/champion). The in-process mode is what the
+hosted demo on Streamlit Community Cloud uses: no API server needed.
 Optional environment: FRAUD_REPO_URL, FRAUD_PUBLIC_API_URL, FRAUD_PUBLIC_MLFLOW_URL (links shown in the sidebar).
 """
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
+# Make `fraudguard` importable without `pip install -e .` (e.g. on Streamlit Community Cloud).
+_SRC = Path(__file__).resolve().parent.parent / "src"
+if _SRC.is_dir() and str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 
 from fraudguard.data import FEATURE_COLS
 from fraudguard.ui_core import (
@@ -19,9 +26,11 @@ from fraudguard.ui_core import (
     best_cost_threshold,
     evaluate_labelled,
     explain_by_occlusion,
+    explain_with_shap,
     make_backend,
     operating_point,
     score_dataframe,
+    supports_shap,
     threshold_sweep,
 )
 from fraudguard.ui_viz import (
@@ -34,6 +43,7 @@ from fraudguard.ui_viz import (
 )
 
 ROOT = Path(__file__).resolve().parent
+REPO = ROOT.parent
 REPO_URL = os.environ.get("FRAUD_REPO_URL", "https://github.com/Rajdeep-Nayak/CreditCard-Fraud-detection")
 PUBLIC_API_URL = os.environ.get("FRAUD_PUBLIC_API_URL", "").rstrip("/")
 PUBLIC_MLFLOW_URL = os.environ.get("FRAUD_PUBLIC_MLFLOW_URL", "").rstrip("/")
@@ -46,7 +56,7 @@ st.markdown(
 <style>
 #MainMenu {visibility: hidden;}
 footer {visibility: hidden;}
-.block-container {padding-top: 1.2rem; max-width: 1200px;}
+.block-container {padding-top: 3.5rem; max-width: 1200px;}
 [data-testid="stMetric"] {background: rgba(128,128,128,0.10); border: 1px solid rgba(128,128,128,0.25);
                           border-radius: 14px; padding: 10px 16px;}
 .stTabs [data-baseweb="tab-list"] {gap: 6px;}
@@ -60,10 +70,21 @@ footer {visibility: hidden;}
 
 
 # ------------------------------------------------------------------ helpers
+def embed_html(html: str, height: int):
+    """Self-made HTML widgets (gauge, hero, diagram). st.iframe replaces components.html in new Streamlit."""
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=height)
+    else:
+        import streamlit.components.v1 as components
+
+        components.html(html, height=height)
+
+
 def show_chart(chart):
     """Altair chart that fills the width on both old and new Streamlit versions."""
+    height = chart.to_dict().get("height")
     try:
-        st.altair_chart(chart, width="stretch")
+        st.altair_chart(chart, width="stretch", **({"height": int(height)} if isinstance(height, (int, float)) else {}))
     except TypeError:
         st.altair_chart(chart, use_container_width=True)
 
@@ -95,14 +116,17 @@ try:
     info = backend.info()
 except Exception as exc:  # noqa: BLE001
     st.error(f"Could not reach the model: {exc}")
-    st.info("Start the API (`uvicorn fraudguard.api.main:app`) and set FRAUD_API_URL, or export the champion to artifacts/champion.")
+    st.info(
+        "Start the API (`uvicorn fraudguard.api.main:app`) and set FRAUD_API_URL, or make sure "
+        "deploy/champion/model.joblib exists (it is committed to the repository)."
+    )
     st.stop()
 
 model_threshold = float(info["threshold"])
 validation = info.get("validation_metrics", {})
 model_label = f"{info.get('model_type')} v{info.get('version')}"
 
-components.html(hero_html(model_label, REPO_URL), height=215)
+embed_html(hero_html(model_label, REPO_URL), height=240)
 
 k1, k2, k3, k4 = st.columns(4)
 k1.metric("Champion model", model_label)
@@ -113,7 +137,8 @@ k4.metric("Cost-tuned threshold", f"{model_threshold:.3f}")
 with st.expander("New here? A 60-second guided tour"):
     st.markdown(
         """
-1. **Score a transaction**: pick *Held-out fraud #1*, press **Score**, and read the gauge and the explanation.
+1. **Score a transaction**: press **Score**, read the gauge and the SHAP explanation, then try the other samples,
+   including the fraud the model misses and the false alarm.
 2. **Batch analysis**: load the demo batch and see precision and recall on real held-out data.
 3. **Cost simulator**: drag the threshold in the sidebar and watch cost, recall and false alarms trade off.
    Then raise *cost of a false alarm* to 50 and see the best threshold move.
@@ -151,8 +176,15 @@ with st.sidebar:
     if PUBLIC_MLFLOW_URL:
         st.markdown(f"[MLflow experiments and registry]({PUBLIC_MLFLOW_URL})")
 
-tab_score, tab_batch, tab_sim, tab_how, tab_card = st.tabs(
-    ["🔍 Score a transaction", "📦 Batch analysis", "💰 Cost simulator", "⚙️ How it works", "📄 Model card"]
+tab_score, tab_batch, tab_sim, tab_eval, tab_how, tab_card = st.tabs(
+    [
+        "🔍 Score a transaction",
+        "📦 Batch analysis",
+        "💰 Cost simulator",
+        "🧪 Validation & SHAP",
+        "⚙️ How it works",
+        "📄 Model card",
+    ]
 )
 
 # ------------------------------------------------------------------ 1. single transaction
@@ -179,13 +211,21 @@ with tab_score:
                 prediction = backend.predict([record])[0]
                 latency_ms = (time.perf_counter() - started) * 1000
                 with st.spinner("Explaining the score..."):
-                    contributions = explain_by_occlusion(backend, record)
+                    if supports_shap(backend):
+                        contributions, base_value, units = explain_with_shap(backend.bundle.model, record)
+                        method = "shap"
+                    else:
+                        contributions, base_value, units = explain_by_occlusion(backend, record), None, None
+                        method = "occlusion"
             except Exception as exc:  # noqa: BLE001
                 st.error(f"Scoring failed: {exc}")
             else:
                 st.session_state["single"] = {
                     "probability": prediction["fraud_probability"],
                     "contributions": contributions,
+                    "method": method,
+                    "base_value": base_value,
+                    "units": units,
                     "latency_ms": latency_ms,
                     "sample": choice,
                     "actual_class": sample.get("actual_class"),
@@ -200,7 +240,7 @@ with tab_score:
         else:
             probability = result["probability"]
             flagged = probability >= threshold
-            components.html(gauge_html(probability, threshold), height=250)
+            embed_html(gauge_html(probability, threshold), height=290)
 
             m1, m2 = st.columns(2)
             m1.metric("Scoring latency", f"{result['latency_ms']:.0f} ms")
@@ -218,13 +258,29 @@ with tab_score:
                 m2.metric("Ground truth", label, outcome, delta_color="off")
 
     if st.session_state.get("single"):
+        single = st.session_state["single"]
         st.markdown("#### Why this score?")
-        st.caption(
-            "Each bar is how much the probability drops when that feature is replaced by a neutral value "
-            "(0 for V1-V28, a typical amount for Amount). Red pushed the score up, green pulled it down. "
-            "This one-feature-at-a-time estimate ignores interactions, so it is an approximation, not SHAP."
-        )
-        show_chart(effects_chart(st.session_state["single"]["contributions"]))
+        if single.get("method") == "shap" and single.get("units") == "probability":
+            st.caption(
+                f"Exact SHAP values (TreeSHAP) for this transaction. The model starts from an average score of "
+                f"{single['base_value']:.2f} and each feature moves it up (red) or down (green); the bars add up "
+                f"exactly to the final {single['probability']:.3f}. V1-V28 are anonymised PCA components, so their "
+                "names carry no business meaning, but the pattern shows which signals the model relies on."
+            )
+            show_chart(effects_chart(single["contributions"], x_title="SHAP value (contribution to fraud probability)"))
+        elif single.get("method") == "shap":
+            st.caption(
+                "Exact SHAP values (TreeSHAP) for this transaction, in log-odds: each feature moves the score up "
+                "(red) or down (green) from the model's average. V1-V28 are anonymised PCA components."
+            )
+            show_chart(effects_chart(single["contributions"], x_title="SHAP value (log-odds of fraud)"))
+        else:
+            st.caption(
+                "Each bar is how much the probability drops when that feature is replaced by a neutral value "
+                "(0 for V1-V28, a typical amount for Amount). Red pushed the score up, green pulled it down. "
+                "This one-feature-at-a-time estimate ignores interactions, so it is an approximation, not SHAP."
+            )
+            show_chart(effects_chart(single["contributions"]))
 
 # ------------------------------------------------------------------ 2. batch
 with tab_batch:
@@ -357,10 +413,47 @@ with tab_sim:
             "is re-weighted to the real fraud rate. With so few frauds the curves are noisy, so read the shape, not the decimals."
         )
 
-# ------------------------------------------------------------------ 4. how it works
+# ------------------------------------------------------------------ 4. validation and explainability
+with tab_eval:
+    st.subheader("How sure are we about these numbers?")
+    report_path = REPO / "reports" / "evaluation.json"
+    report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else None
+    if report is None:
+        st.info("Run `python -m fraudguard.evaluate` to create the validation report.")
+    else:
+        ci = report["champion"]["test_bootstrap_95ci"]
+        c1, c2, c3 = st.columns(3)
+        for col, key, label in ((c1, "pr_auc", "Test PR-AUC"), (c2, "recall", "Fraud recall"),
+                                (c3, "precision", "Fraud precision")):
+            col.metric(label, f"{ci[key]['point']:.2f}", f"95% CI {ci[key]['low']:.2f} to {ci[key]['high']:.2f}",
+                       delta_color="off")
+        st.caption(
+            "Confidence intervals from 1,000 bootstrap resamples of the test window. It holds only "
+            f"{report['splits']['test']['frauds']} frauds, so the honest answer is a range, not a single number."
+        )
+        st.markdown("**Walk-forward cross-validation**")
+        st.caption(
+            "Each fold trains on every transaction up to a point in time and validates on the next block, so the "
+            "model never sees the future. The test window is not used at all. This also compares ways of handling "
+            "the 0.17 % class imbalance: no reweighting, class weights and SMOTE (applied inside each training fold only)."
+        )
+        cv_png = REPO / "docs" / "cv_pr_auc.png"
+        if cv_png.exists():
+            st.image(str(cv_png))
+        st.markdown("**What the model relies on (SHAP)**")
+        st.caption(
+            "Each dot is one test-window transaction. Features are ranked by their average impact; red dots are high "
+            "feature values. Low values of V12, V14, V10 and V17 and high values of V4 and V11 push the score towards "
+            "fraud. The Score tab shows the same breakdown for a single transaction."
+        )
+        shap_png = REPO / "docs" / "shap_summary.png"
+        if shap_png.exists():
+            st.image(str(shap_png))
+
+# ------------------------------------------------------------------ 5. how it works
 with tab_how:
     st.subheader("From notebook to product")
-    components.html(architecture_html(), height=270)
+    embed_html(architecture_html(), height=270)
     with st.expander("Why a time-based split?"):
         st.write(
             "Fraud patterns drift. Training on the past and testing on the future is how a deployed model is actually "
@@ -384,7 +477,7 @@ with tab_how:
     st.markdown("**Run the whole stack yourself**")
     st.code("git clone " + REPO_URL + "\ncd CreditCard-Fraud-detection\ndocker compose up --build", language="bash")
 
-# ------------------------------------------------------------------ 5. model card
+# ------------------------------------------------------------------ 6. model card
 with tab_card:
     st.subheader("Model card")
     st.markdown(
@@ -399,7 +492,8 @@ end-to-end ML workflow, **not** a production fraud system.
 0.17 % fraud. Features V1-V28 are PCA components, so they cannot be interpreted directly.
 
 **Evaluation.** Train on the earliest transactions, tune the threshold on the next window, report on the most recent
-20 %. Models are compared on validation PR-AUC only.
+20 %. Models are compared with walk-forward cross-validation and validation PR-AUC; the test window is only
+used for the final report, with bootstrap confidence intervals (see the Validation & SHAP tab).
 
 **Validation performance of this champion.** PR-AUC {validation.get('pr_auc', float('nan')):.3f}, fraud precision
 {validation.get('precision', float('nan')):.0%}, recall {validation.get('recall', float('nan')):.0%}.
@@ -409,7 +503,8 @@ Test-window results for all three model families are in the [README]({REPO_URL}#
 - The test window holds only 74 frauds, so differences of a few transactions between models are within noise.
 - The data is from 2013 and from one region; fraud behaviour has changed since, so the model would need retraining.
 - Costs are illustrative assumptions (a missed fraud costs its amount, a false alarm costs a fixed 5).
-- The per-feature explanation is a quick estimate, not SHAP.
+- SHAP explains what the model does, not why fraud happens: V1-V28 are anonymised, so explanations cannot be
+  turned into business rules.
 - No fairness analysis is possible: the features are anonymised and carry no demographic information.
 """
     )
