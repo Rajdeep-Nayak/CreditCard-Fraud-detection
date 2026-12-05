@@ -12,7 +12,7 @@ RUN pip install --no-deps .
 
 COPY .streamlit ./.streamlit
 COPY app ./app
-COPY docs/sample_transaction.json docs/cv_pr_auc.png docs/shap_summary.png ./docs/
+COPY docs/sample_transaction.json docs/cv_pr_auc.png docs/shap_summary.png docs/calibration.png ./docs/
 COPY reports ./reports
 ENV FRAUD_API_URL=http://api:8000
 

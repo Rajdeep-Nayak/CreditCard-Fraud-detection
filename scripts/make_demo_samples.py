@@ -14,6 +14,7 @@ from pathlib import Path
 
 from fraudguard.config import load_config
 from fraudguard.data import FEATURE_COLS, TARGET, load_data, split_data
+from fraudguard.monitoring import MONITORED_FEATURES, build_reference, sample_stream
 from fraudguard.serving import load_local_bundle
 from fraudguard.ui_core import build_demo_batch, pick_demo_samples, pick_showcase_samples
 
@@ -36,6 +37,18 @@ def main() -> None:
     else:
         samples = pick_demo_samples(test, n_each=3, seed=cfg["split"]["seed"])
     (OUT / "demo_samples.json").write_text(json.dumps(samples, indent=2), encoding="utf-8")
+
+    if (model_dir / "model.joblib").exists():
+        # live-monitoring demo: the test window as a (down-sampled) stream, and a drift reference built from
+        # the validation window, the most recent data before "deployment". (Against the older training window,
+        # V1 and V3 already show PSI > 1: a real day-over-day shift that a monitor would flag constantly.)
+        stream = sample_stream(test, legit_frac=0.1, seed=cfg["split"]["seed"])
+        stream[FEATURE_COLS] = stream[FEATURE_COLS].round(5)
+        stream.to_csv(OUT / "demo_stream.csv.gz", index=False, compression="gzip")
+        val_scores = bundle.model.predict_proba(splits.val[FEATURE_COLS])[:, 1]
+        reference = build_reference(splits.val, MONITORED_FEATURES, scores=val_scores)
+        (OUT / "monitoring_reference.json").write_text(json.dumps(reference, indent=1), encoding="utf-8")
+        print(f"Wrote a {len(stream):,}-row stream ({int(stream[TARGET].sum())} frauds) and the drift reference")
 
     batch = build_demo_batch(test, n_legit=300, seed=cfg["split"]["seed"])
     batch.to_csv(OUT / "demo_batch.csv", index=False)
