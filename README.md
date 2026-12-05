@@ -1,12 +1,12 @@
 # fraudguard: credit card fraud detection, built like a product
 
-[![Live demo](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://rajdeep-fraudguard.streamlit.app)
+[![Live demo](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://creditcard-fraud-detection-7jjggtjcmbbgr99ckpcbde.streamlit.app)
 [![CI](https://github.com/Rajdeep-Nayak/CreditCard-Fraud-detection/actions/workflows/ci.yml/badge.svg)](https://github.com/Rajdeep-Nayak/CreditCard-Fraud-detection/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![LightGBM](https://img.shields.io/badge/LightGBM-Optuna--tuned-green)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
-**[▶ Try the live demo](https://rajdeep-fraudguard.streamlit.app)**: score real held-out transactions, see *why* the
+**[▶ Try the live demo](https://creditcard-fraud-detection-7jjggtjcmbbgr99ckpcbde.streamlit.app)**: score real held-out transactions, see *why* the
 model flagged them (SHAP), size an analyst team, and break the data feed to watch the drift monitor catch it.
 
 An end-to-end fraud-detection system on 284k real card transactions (0.17 % fraud): leakage-free time-based
@@ -129,7 +129,7 @@ streamlit run app/streamlit_app.py        # uses the committed model in deploy/c
 1. Go to [share.streamlit.io](https://share.streamlit.io) and sign in with GitHub.
 2. Click **Create app** → **Deploy a public app from GitHub**.
 3. Repository `Rajdeep-Nayak/CreditCard-Fraud-detection`, branch `main`, main file `app/streamlit_app.py`.
-4. Set **App URL** to `rajdeep-fraudguard` (or any free name), open **Advanced settings** and pick **Python 3.12**.
+4. Optionally set a short **App URL**, open **Advanced settings** and pick **Python 3.12**.
 5. Click **Deploy**. Dependencies come from `app/requirements.txt` (and `packages.txt`); no secrets or API server
    are needed.
 
