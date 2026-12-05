@@ -156,6 +156,70 @@ def explain_by_occlusion(backend, record: Mapping[str, float], reference: Mappin
     return rows
 
 
+TIME_GROUP = {"hour_sin": "Time (hour of day)", "hour_cos": "Time (hour of day)"}
+
+
+def supports_shap(backend) -> bool:
+    """True when the backend holds an in-process tree model that TreeSHAP can explain exactly."""
+    model = getattr(getattr(backend, "bundle", None), "model", None)
+    steps = getattr(model, "named_steps", None)
+    if not steps or "prep" not in steps or "clf" not in steps:
+        return False
+    clf = steps["clf"]
+    return hasattr(clf, "estimators_") or type(clf).__name__ in {
+        "HistGradientBoostingClassifier", "LGBMClassifier", "XGBClassifier",
+    }
+
+
+def explain_with_shap(model, record: Mapping[str, float]) -> tuple[list[dict], float, str]:
+    """Exact TreeSHAP for one transaction.
+
+    Returns (rows, base_value, units). base_value + sum(effects) equals the model output in
+    `units`: "probability" for random forests, "log-odds" for gradient boosting. The two
+    hour-of-day features are summed back into one `Time` row so every row maps to a raw input column.
+    """
+    prep, clf = model.named_steps["prep"], model.named_steps["clf"]
+    raw = to_frame([record])
+    names = list(prep.get_feature_names_out())
+    xt = pd.DataFrame(prep.transform(raw), columns=names)
+    explainer = _tree_explainer(clf)
+    values = np.asarray(explainer.shap_values(xt, check_additivity=False))
+    base = np.asarray(explainer.expected_value)
+    if values.ndim == 3:  # (rows, features, classes)
+        values, base = values[0, :, 1], float(base.ravel()[1])
+    else:
+        values, base = values[0], float(base.ravel()[-1])
+
+    effects: dict[str, float] = {}
+    for name, value in zip(names, values, strict=True):
+        key = TIME_GROUP.get(name, name)
+        effects[key] = effects.get(key, 0.0) + float(value)
+    rows = [
+        {
+            "feature": feature,
+            "value": float(record["Time" if feature.startswith("Time") else feature]),
+            "effect": effect,
+        }
+        for feature, effect in effects.items()
+    ]
+    rows.sort(key=lambda r: abs(r["effect"]), reverse=True)
+    probability = float(clf.predict_proba(xt.to_numpy())[0, 1])
+    units = "probability" if abs(base + sum(effects.values()) - probability) < 1e-3 else "log-odds"
+    return rows, base, units
+
+
+_EXPLAINERS: dict[int, Any] = {}
+
+
+def _tree_explainer(clf):
+    import shap
+
+    key = id(clf)
+    if key not in _EXPLAINERS:
+        _EXPLAINERS[key] = shap.TreeExplainer(clf)
+    return _EXPLAINERS[key]
+
+
 # --------------------------------------------------------------------------------------
 # Demo samples
 # --------------------------------------------------------------------------------------
@@ -174,6 +238,42 @@ def pick_demo_samples(test_df: pd.DataFrame, n_each: int = 3, seed: int = 42) ->
                 }
             )
     return samples
+
+
+def pick_showcase_samples(test_df: pd.DataFrame, scores, threshold: float) -> list[dict]:
+    """Held-out transactions that tell the model's whole story, good and bad.
+
+    Picks a confidently caught fraud, a fraud caught close to the threshold, a fraud the model
+    misses, an ordinary legitimate payment and (if there is one) a false alarm. Showing the
+    misses and false alarms on purpose keeps the demo honest.
+    """
+    df = test_df.assign(_score=np.asarray(scores, dtype=float)).reset_index(drop=True)
+    fraud, legit = df[df[TARGET] == 1], df[df[TARGET] == 0]
+    caught, missed = fraud[fraud["_score"] >= threshold], fraud[fraud["_score"] < threshold]
+    false_alarms = legit[legit["_score"] >= threshold]
+
+    picks: list[tuple[str, pd.DataFrame]] = []
+    if len(caught):
+        picks.append(("Fraud: caught with high confidence", caught.nlargest(1, "_score")))
+        close = caught.nsmallest(1, "_score")
+        if len(caught) > 1:
+            picks.append(("Fraud: caught, but a close call", close))
+    if len(missed):
+        picks.append(("Fraud: the model misses this one", missed.nlargest(1, "_score")))
+    typical = legit.iloc[(legit["Amount"] - legit["Amount"].median()).abs().argsort()[:1]]
+    picks.append(("Legitimate: an everyday purchase", typical))
+    picks.append(("Legitimate: a large purchase", legit.nlargest(1, "Amount")))
+    if len(false_alarms):
+        picks.append(("Legitimate: flagged anyway (false alarm)", false_alarms.nlargest(1, "_score")))
+
+    return [
+        {
+            "name": name,
+            "actual_class": int(rows.iloc[0][TARGET]),
+            "record": {c: float(rows.iloc[0][c]) for c in FEATURE_COLS},
+        }
+        for name, rows in picks
+    ]
 
 
 def build_demo_batch(test_df: pd.DataFrame, n_legit: int = 300, seed: int = 42) -> pd.DataFrame:

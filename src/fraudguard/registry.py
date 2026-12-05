@@ -100,7 +100,7 @@ def _print_table(versions: list[dict], metric: str, alias: str) -> None:
         score = _score(v, metric)
         print(
             f"{v['version']:>4}  {t.get('model', '?'):<10} {t.get('imbalance', '?'):<13} "
-            f"{('%.4f' % score) if score is not None else '-':<14} "
+            f"{f'{score:.4f}' if score is not None else '-':<14} "
             f"{t.get('threshold', '-')[:10]:<12} {','.join(v['aliases'])}"
         )
 

@@ -5,8 +5,8 @@
 
 import logging
 import os
+from collections.abc import Callable
 from contextlib import asynccontextmanager
-from typing import Callable, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,7 +30,7 @@ _THRESHOLD_QUERY = Query(
 )
 
 
-def create_app(loader: Optional[Callable[[], ModelBundle]] = None) -> FastAPI:
+def create_app(loader: Callable[[], ModelBundle] | None = None) -> FastAPI:
     """`loader` is injectable so tests can serve a tiny model without any MLflow or files."""
     loader = loader or load_bundle
 
@@ -77,13 +77,13 @@ def create_app(loader: Optional[Callable[[], ModelBundle]] = None) -> FastAPI:
         return {**bundle.info, "threshold": bundle.threshold}
 
     @app.post("/predict", response_model=PredictResponse)
-    def predict(tx: Transaction, request: Request, threshold: Optional[float] = _THRESHOLD_QUERY):
+    def predict(tx: Transaction, request: Request, threshold: float | None = _THRESHOLD_QUERY):
         bundle = get_bundle(request)
         result = predict_records(bundle, [tx.model_dump()], threshold)[0]
         return {**result, "model_version": bundle.version}
 
     @app.post("/predict/batch", response_model=BatchPredictResponse)
-    def predict_batch(payload: BatchRequest, request: Request, threshold: Optional[float] = _THRESHOLD_QUERY):
+    def predict_batch(payload: BatchRequest, request: Request, threshold: float | None = _THRESHOLD_QUERY):
         bundle = get_bundle(request)
         predictions = predict_records(bundle, [t.model_dump() for t in payload.transactions], threshold)
         return {

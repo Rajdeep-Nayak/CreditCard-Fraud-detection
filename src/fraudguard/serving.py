@@ -4,7 +4,9 @@ Kept separate from FastAPI so it is easy to test and reuse (batch scoring, noteb
 
 Model sources (environment variables):
     FRAUD_MODEL_SOURCE = local (default) | registry
-    FRAUD_MODEL_DIR    = artifacts/champion   (for local; needs model.joblib + metadata.json)
+    FRAUD_MODEL_DIR    = artifacts/champion   (for local; needs model.joblib + metadata.json).
+                         If unset and artifacts/champion does not exist, the committed
+                         deploy/champion is used, so the app runs straight from a fresh clone.
     FRAUD_CONFIG       = configs/train.yaml   (for registry)
 
 Security note: model.joblib is a pickle. Only load files that you produced yourself.
@@ -112,11 +114,25 @@ def load_registry_bundle(cfg: dict) -> ModelBundle:
     return ModelBundle(model, threshold, _build_info(meta, f"registry:{reg['model_name']}@{reg['champion_alias']}"))
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def default_model_dir() -> Path:
+    """artifacts/champion if it was exported locally, otherwise the committed deploy/champion."""
+    for candidate in (Path("artifacts/champion"), REPO_ROOT / "artifacts" / "champion"):
+        if (candidate / "model.joblib").exists():
+            return candidate
+    for candidate in (Path("deploy/champion"), REPO_ROOT / "deploy" / "champion"):
+        if (candidate / "model.joblib").exists():
+            return candidate
+    return Path("artifacts/champion")
+
+
 def load_bundle(env: Mapping[str, str] | None = None) -> ModelBundle:
     env = os.environ if env is None else env
     source = env.get("FRAUD_MODEL_SOURCE", "local").lower()
     if source == "local":
-        return load_local_bundle(env.get("FRAUD_MODEL_DIR", "artifacts/champion"))
+        return load_local_bundle(env.get("FRAUD_MODEL_DIR") or default_model_dir())
     if source == "registry":
         from .config import load_config
 
