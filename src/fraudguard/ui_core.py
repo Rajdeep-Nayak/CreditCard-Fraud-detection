@@ -175,7 +175,9 @@ def explain_with_shap(model, record: Mapping[str, float]) -> tuple[list[dict], f
     """Exact TreeSHAP for one transaction.
 
     Returns (rows, base_value, units). base_value + sum(effects) equals the model output in
-    `units`: "probability" for random forests, "log-odds" for gradient boosting. The two
+    `units`: "probability" for random forests, "log-odds" for gradient boosting. For a
+    CalibratedPipeline with a log-odds model the values are rescaled, so they add up exactly to
+    the calibrated log-odds. The two
     hour-of-day features are summed back into one `Time` row so every row maps to a raw input column.
     """
     prep, clf = model.named_steps["prep"], model.named_steps["clf"]
@@ -205,6 +207,14 @@ def explain_with_shap(model, record: Mapping[str, float]) -> tuple[list[dict], f
     rows.sort(key=lambda r: abs(r["effect"]), reverse=True)
     probability = float(clf.predict_proba(xt.to_numpy())[0, 1])
     units = "probability" if abs(base + sum(effects.values()) - probability) < 1e-3 else "log-odds"
+    scale, shift = getattr(model, "a", None), getattr(model, "b", None)
+    if scale is not None and shift is not None:  # CalibratedPipeline: Platt scaling is linear in log-odds
+        if units == "log-odds":
+            for row in rows:
+                row["effect"] *= scale
+            base = scale * base + shift
+        else:
+            units = "raw probability"  # before calibration; no exact mapping to the calibrated score
     return rows, base, units
 
 
@@ -262,7 +272,8 @@ def pick_showcase_samples(test_df: pd.DataFrame, scores, threshold: float) -> li
         picks.append(("Fraud: the model misses this one", missed.nlargest(1, "_score")))
     typical = legit.iloc[(legit["Amount"] - legit["Amount"].median()).abs().argsort()[:1]]
     picks.append(("Legitimate: an everyday purchase", typical))
-    picks.append(("Legitimate: a large purchase", legit.nlargest(1, "Amount")))
+    allowed = legit[legit["_score"] < threshold]
+    picks.append(("Legitimate: a large purchase, correctly allowed", (allowed if len(allowed) else legit).nlargest(1, "Amount")))
     if len(false_alarms):
         picks.append(("Legitimate: flagged anyway (false alarm)", false_alarms.nlargest(1, "_score")))
 
@@ -347,3 +358,77 @@ def best_cost_threshold(sweep: pd.DataFrame) -> float:
 def operating_point(scored: pd.DataFrame, cost_fp: float, threshold: float) -> dict[str, float]:
     """Weighted metrics at exactly one threshold."""
     return threshold_sweep(scored, cost_fp, [threshold]).iloc[0].to_dict()
+
+
+# --------------------------------------------------------------------------------------
+# Live monitoring replay
+# --------------------------------------------------------------------------------------
+def replay_stream(
+    backend,
+    stream: pd.DataFrame,
+    reference: Mapping[str, Any],
+    threshold: float,
+    window_minutes: int = 30,
+    incident: str = "none",
+    incident_from: float = 0.5,
+) -> tuple[pd.DataFrame, list[pd.DataFrame], pd.DataFrame]:
+    """Replay a time-ordered stream in fixed windows, as a monitoring job would see it.
+
+    From `incident_from` (share of the windows) onwards a simulated incident can be injected.
+    Returns (per-window summary, per-window drift tables, the scored stream).
+    """
+    from .monitoring import drift_table, inject_drift
+
+    df = stream.copy()
+    start = df["Time"].min()
+    df["window"] = ((df["Time"] - start) // (window_minutes * 60)).astype(int)
+    sizes = df.groupby("window").size()
+    if len(sizes) > 2 and sizes.iloc[-1] < 0.5 * sizes.median():  # fold a short last window into the previous one
+        df.loc[df["window"] == sizes.index[-1], "window"] = sizes.index[-2]
+    n_windows = int(df["window"].max()) + 1
+    first_bad = int(np.ceil(n_windows * incident_from))
+    if incident != "none":
+        bad = df["window"] >= first_bad
+        df.loc[bad, FEATURE_COLS] = inject_drift(df.loc[bad, FEATURE_COLS], incident)[FEATURE_COLS].to_numpy()
+    df["fraud_probability"] = [p["fraud_probability"] for p in _predict_in_chunks(backend, df[FEATURE_COLS])]
+    df["flagged"] = df["fraud_probability"] >= threshold
+    weights = df["weight"] if "weight" in df.columns else pd.Series(1.0, index=df.index)
+
+    rows, tables = [], []
+    for w, part in df.groupby("window", sort=True):
+        wt = weights.loc[part.index]
+        table = drift_table(reference, part, weights=wt, scores=part["fraud_probability"])
+        features_only = table[table["signal"] != "model score"]
+        score_row = table[table["signal"] == "model score"]
+        fraud = part[TARGET] == 1 if TARGET in part.columns else pd.Series(False, index=part.index)
+        rows.append(
+            {
+                "window": int(w),
+                "clock": _clock(start + w * window_minutes * 60),
+                "transactions": float(wt.sum()),
+                "alerts": float(wt[part["flagged"]].sum()),
+                "frauds": float(wt[fraud].sum()),
+                "caught": float(wt[fraud & part["flagged"]].sum()),
+                "false_alarms": float(wt[~fraud & part["flagged"]].sum()),
+                "max_feature_psi": float(features_only["psi"].max()),
+                "worst_signal": str(features_only.iloc[0]["signal"]),
+                "score_psi": float(score_row["psi"].iloc[0]) if len(score_row) else float("nan"),
+                "incident": incident != "none" and w >= first_bad,
+            }
+        )
+        tables.append(table)
+    return pd.DataFrame(rows), tables, df
+
+
+def _predict_in_chunks(backend, frame: pd.DataFrame) -> list[dict]:
+    records = frame.to_dict("records")
+    out: list[dict] = []
+    for i in range(0, len(records), MAX_BATCH):
+        out.extend(backend.predict(records[i : i + MAX_BATCH]))
+    return out
+
+
+def _clock(seconds: float) -> str:
+    """Seconds since the first transaction of the dataset -> 'day 2, 14:30'."""
+    day, rem = divmod(int(seconds), 86_400)
+    return f"day {day + 1}, {rem // 3600:02d}:{(rem % 3600) // 60:02d}"

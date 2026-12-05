@@ -14,6 +14,7 @@ DEFAULTS: dict[str, Any] = {
     "split": {"strategy": "time", "test_size": 0.2, "val_size": 0.2, "seed": 42},
     "features": {"use_time_features": True, "log_amount": True},
     "imbalance": "class_weight",
+    "calibration": "none",  # none | sigmoid (Platt scaling on the validation window)
     "model": {"name": "hgb", "params": {}},
     "threshold": {
         "strategy": "cost",
@@ -38,6 +39,7 @@ _CHOICES = {
     ("threshold", "fn_cost_mode"): {"amount", "fixed"},
 }
 IMBALANCE_CHOICES = {"class_weight", "smote", "none"}
+CALIBRATION_CHOICES = {"none", "sigmoid"}
 
 
 def deep_update(base: dict, new: dict) -> dict:
@@ -57,6 +59,8 @@ def validate(cfg: dict) -> None:
             raise ValueError(f"{section}.{key} must be one of {sorted(allowed)}, got {cfg[section][key]!r}")
     if cfg["imbalance"] not in IMBALANCE_CHOICES:
         raise ValueError(f"imbalance must be one of {sorted(IMBALANCE_CHOICES)}, got {cfg['imbalance']!r}")
+    if cfg["calibration"] not in CALIBRATION_CHOICES:
+        raise ValueError(f"calibration must be one of {sorted(CALIBRATION_CHOICES)}, got {cfg['calibration']!r}")
     split = cfg["split"]
     if not (0 < split["test_size"] < 0.5 and 0 < split["val_size"] < 0.5):
         raise ValueError("split.test_size and split.val_size must be in (0, 0.5)")
