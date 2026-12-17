@@ -70,8 +70,10 @@ Optuna search (40 trials, scored by this same walk-forward PR-AUC) took LightGBM
 
 **Not peeking at the test set.** Tuned LightGBM beat the previous random-forest champion on walk-forward CV (0.77
 vs 0.74) and on validation PR-AUC (0.78 vs 0.76), so the promotion rule made it champion. On the test window it
-scores 0.79 against the random forest's 0.81. A paired bootstrap puts that difference between -0.03 and +0.01, so
-there is no real difference. Switching back because the test set looked better would quietly overfit to it.
+scores 0.79 against the random forest's 0.81. A gap of 0.02 is well inside the champion's own 95 % bootstrap interval
+(0.70 to 0.88), so the test window cannot tell the two apart. To check it directly, run a paired bootstrap on the same
+test rows: `python -m fraudguard.evaluate --skip-cv --baseline-model-dir <random-forest model dir>`. Switching back
+because the test set looked better would quietly overfit to it.
 An amount-aware expected-loss decision rule was also tried; it lost on validation, so it was not adopted.
 
 ### Calibration

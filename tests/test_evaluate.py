@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from fraudguard.evaluate import bootstrap_ci, walk_forward_folds
+from fraudguard.evaluate import bootstrap_ci, paired_bootstrap_diff, walk_forward_folds
 from fraudguard.serving import default_model_dir
 
 
@@ -31,3 +31,22 @@ def test_bootstrap_ci_brackets_the_point_estimate():
 
 def test_committed_champion_is_found_from_a_fresh_clone():
     assert (default_model_dir() / "model.joblib").exists()
+
+
+def test_paired_bootstrap_same_model_is_not_significant():
+    rng = np.random.default_rng(2)
+    y = (rng.random(3000) < 0.05).astype(int)
+    score = np.clip(y * 0.3 + rng.random(3000) * 0.7, 0, 1)
+    out = paired_bootstrap_diff(y, score, score, n_boot=200)
+    assert out["diff_point"] == 0 and out["diff_low"] == 0 and out["diff_high"] == 0
+    assert not out["significant"]
+
+
+def test_paired_bootstrap_detects_a_clearly_better_model():
+    rng = np.random.default_rng(3)
+    y = (rng.random(3000) < 0.05).astype(int)
+    good = np.clip(y * 0.6 + rng.random(3000) * 0.4, 0, 1)
+    noise = rng.random(3000)
+    out = paired_bootstrap_diff(y, good, noise, n_boot=200)
+    assert out["diff_low"] <= out["diff_point"] <= out["diff_high"]
+    assert out["diff_low"] > 0 and out["significant"]
