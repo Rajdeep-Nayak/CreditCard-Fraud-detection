@@ -8,6 +8,8 @@ Answers the questions a single train/val/test split cannot:
    Gives mean +/- std PR-AUC per model and per imbalance strategy.
 2. Bootstrap 95 % confidence intervals for the champion on the test window, because
    74 frauds is a small sample and point estimates alone overstate precision.
+   With --baseline-model-dir, a paired bootstrap of the PR-AUC difference between the
+   champion and a previous model on the same test rows.
 3. SHAP explanations of the champion (global feature importance), using the exact
    TreeExplainer on the model's own preprocessed features.
 
@@ -127,6 +129,42 @@ def bootstrap_ci(y_true, y_score, threshold: float, n_boot: int = 1000, seed: in
     return {
         k: {"point": point[k], "low": float(np.percentile(v, 2.5)), "high": float(np.percentile(v, 97.5))}
         for k, v in stats.items()
+    }
+
+
+def paired_bootstrap_diff(y_true, score_a, score_b, n_boot: int = 1000, seed: int = 0) -> dict:
+    """Paired bootstrap 95 % CI for PR-AUC(A) - PR-AUC(B) on the same rows.
+
+    Each resample draws one set of row indices and scores both models on it, so the
+    noise that comes from *which* transactions landed in the test window cancels out.
+    If the interval contains 0, the test window cannot tell the two models apart.
+    """
+    from sklearn.metrics import average_precision_score
+
+    y_true = np.asarray(y_true).astype(int)
+    score_a = np.asarray(score_a, dtype=float)
+    score_b = np.asarray(score_b, dtype=float)
+    if not len(y_true) == len(score_a) == len(score_b):
+        raise ValueError("y_true, score_a and score_b must have the same length")
+    rng = np.random.default_rng(seed)
+    n = len(y_true)
+    diffs = []
+    for _ in range(n_boot):
+        idx = rng.integers(0, n, n)
+        yt = y_true[idx]
+        if yt.sum() == 0:
+            continue
+        diffs.append(average_precision_score(yt, score_a[idx]) - average_precision_score(yt, score_b[idx]))
+    diffs = np.asarray(diffs)
+    low, high = float(np.percentile(diffs, 2.5)), float(np.percentile(diffs, 97.5))
+    return {
+        "pr_auc_a": float(average_precision_score(y_true, score_a)),
+        "pr_auc_b": float(average_precision_score(y_true, score_b)),
+        "diff_point": float(average_precision_score(y_true, score_a) - average_precision_score(y_true, score_b)),
+        "diff_low": low,
+        "diff_high": high,
+        "significant": not (low <= 0.0 <= high),
+        "n_boot": int(len(diffs)),
     }
 
 
@@ -275,6 +313,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", default="configs/train.yaml")
     parser.add_argument("--model-dir", default="deploy/champion", help="champion to evaluate on the test window")
     parser.add_argument("--folds", type=int, default=4)
+    parser.add_argument("--baseline-model-dir", default=None,
+                        help="optional previous model to compare with the champion (paired bootstrap on PR-AUC)")
     parser.add_argument("--n-boot", type=int, default=1000)
     parser.add_argument("--shap-rows", type=int, default=2000)
     parser.add_argument("--out", default="reports/evaluation.json")
@@ -314,6 +354,17 @@ def main(argv: list[str] | None = None) -> None:
     )
     for k, v in report["champion"]["test_bootstrap_95ci"].items():
         print(f"  test {k:<9} {v['point']:.3f}  95% CI [{v['low']:.3f}, {v['high']:.3f}]")
+
+    if args.baseline_model_dir:  # champion vs. a previous model on the same test rows
+        baseline = joblib.load(Path(args.baseline_model_dir) / "model.joblib")
+        base_meta = json.loads((Path(args.baseline_model_dir) / "metadata.json").read_text())
+        base_score = baseline.predict_proba(test[FEATURE_COLS])[:, 1]
+        cmp = paired_bootstrap_diff(test[TARGET], score, base_score, args.n_boot)
+        cmp["baseline_model"] = base_meta.get("model")
+        report["champion"]["vs_baseline_paired_bootstrap"] = cmp
+        verdict = "a real difference" if cmp["significant"] else "no real difference"
+        print(f"  PR-AUC champion - {cmp['baseline_model']}: {cmp['diff_point']:+.3f}  "
+              f"95% CI [{cmp['diff_low']:+.3f}, {cmp['diff_high']:+.3f}] -> {verdict}")
     plot_cost_curve(test[TARGET], score, amounts, cost_fp, threshold, figs / "cost_threshold.png")
 
     if hasattr(model, "raw_proba"):  # calibrated champion: compare before / after Platt scaling
